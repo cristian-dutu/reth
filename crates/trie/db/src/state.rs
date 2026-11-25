@@ -264,8 +264,8 @@ impl<'a, TX: DbTx, A: crate::TrieTableAdapter> DatabaseStateRoot<'a, TX>
 impl DatabaseHashedPostState for HashedPostStateSorted {
     /// Builds a sorted hashed post-state from reverts.
     ///
-    /// Reads MDBX data directly into Vecs, using `HashSet`s only to track seen keys.
-    /// This avoids intermediate `HashMap` allocations since MDBX data is already sorted.
+    /// Streams the changesets of the range into Vecs, using `HashSet`s only to track seen keys.
+    /// This avoids collecting the range and intermediate `HashMap` allocations.
     ///
     /// - Reads the first occurrence of each changed account/storage slot in the range.
     /// - Addresses are always keccak256-hashed.
@@ -292,12 +292,14 @@ impl DatabaseHashedPostState for HashedPostStateSorted {
         // Iterate over account changesets and record value before first occurring account change
         let mut accounts = Vec::new();
         let mut seen_accounts = HashSet::new();
-        for entry in provider.account_changesets_range(start..end)? {
-            let (_, AccountBeforeTx { address, info }) = entry;
-            if seen_accounts.insert(address) {
-                accounts.push((keccak256(address), info));
-            }
-        }
+        provider.for_each_account_changeset(
+            start..end,
+            |_, AccountBeforeTx { address, info }| {
+                if seen_accounts.insert(address) {
+                    accounts.push((keccak256(address), info));
+                }
+            },
+        )?;
         accounts.sort_unstable_by_key(|(hash, _)| *hash);
 
         // Read storages into B256Map<Vec<_>> with HashSet to track seen keys.
@@ -310,24 +312,25 @@ impl DatabaseHashedPostState for HashedPostStateSorted {
             // Rows are ordered by `BlockNumberAddress`, so all slots of one account arrive
             // consecutively and the address hash can be reused across them.
             let mut last_address: Option<(Address, B256)> = None;
-            for (BlockNumberAddress((_, address)), storage) in
-                provider.storage_changesets_range(start..=end_inclusive)?
-            {
-                if seen_storage_keys.insert((address, storage.key)) {
-                    let hashed_address = match last_address {
-                        Some((last, hashed)) if last == address => hashed,
-                        _ => {
-                            let hashed = keccak256(address);
-                            last_address = Some((address, hashed));
-                            hashed
-                        }
-                    };
-                    storages
-                        .entry(hashed_address)
-                        .or_default()
-                        .push((keccak256(storage.key), storage.value));
-                }
-            }
+            provider.for_each_storage_changeset(
+                start..=end_inclusive,
+                |BlockNumberAddress((_, address)), storage| {
+                    if seen_storage_keys.insert((address, storage.key)) {
+                        let hashed_address = match last_address {
+                            Some((last, hashed)) if last == address => hashed,
+                            _ => {
+                                let hashed = keccak256(address);
+                                last_address = Some((address, hashed));
+                                hashed
+                            }
+                        };
+                        storages
+                            .entry(hashed_address)
+                            .or_default()
+                            .push((keccak256(storage.key), storage.value));
+                    }
+                },
+            )?;
         }
 
         // Sort storage slots and convert to HashedStorageSorted
